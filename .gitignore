@@ -1,0 +1,27 @@
+# Python & Virtual Environment
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Large raw datasets (keep locally in data/, do not push to GitHub)
+data/GUIDE_Train.csv
+data/GUIDE_Test.csv
+data/GUIDE_Test_Queue_Rankings.csv
+
+# Runtime local SQLite database (auto-created on launch)
+data/soc_triage.db
+data/*.db-journal
+data/*.db-wal
+
+# Unused / archived files
+_unused/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+.env
