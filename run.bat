@@ -34,5 +34,6 @@ if not exist "models\soc_pipeline.joblib" (
     )
 )
 
-echo [GEN SOC ANALYST] Launching local SOC console...
-streamlit run app.py
+echo [GEN SOC ANALYST] Launching Cyber Command Center at http://127.0.0.1:8000 ...
+start "" http://127.0.0.1:8000
+python server.py

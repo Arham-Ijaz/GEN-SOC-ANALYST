@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GEN SOC ANALYST // Tactical Threat Triage</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="cyber-grid-bg"></div>
+  <div class="scanlines"></div>
+
+  <!-- Top Tactical Command Header -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="pulse-dot"></div>
+      <div>
+        <div class="brand-title">GEN SOC ANALYST <span class="brand-ver">v2.0</span></div>
+        <div class="brand-sub">AUTONOMOUS L1 ALERT TRIAGE &amp; THREAT INTELLIGENCE CONSOLE</div>
+      </div>
+    </div>
+
+    <div class="header-controls">
+      <div class="threshold-pill">
+        <span class="mono lbl">CONFIDENCE GATE:</span>
+        <input type="range" id="thresholdSlider" min="0.50" max="0.90" step="0.05" value="0.60" />
+        <span class="mono val" id="thresholdVal">0.60</span>
+      </div>
+      <div class="armed-badge">
+        <span class="pulse-dot small"></span>
+        <span class="mono">SYSTEM STATUS: ARMED // ACTIVE TRIAGE</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Navigation Tabs -->
+  <nav class="nav-tabs">
+    <button class="tab-btn active" data-tab="warroom">War-Room Dashboard</button>
+    <button class="tab-btn" data-tab="analyzer">CSV Threat Analyzer</button>
+    <button class="tab-btn" data-tab="simulator">Alert Simulator</button>
+    <button class="tab-btn" data-tab="audit">Analyst Audit Log</button>
+  </nav>
+
+  <main class="container">
+    <!-- Toast Notification -->
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- TAB 1: EXECUTIVE WAR-ROOM DASHBOARD -->
+    <section id="tab-warroom" class="tab-panel active">
+      <div class="kpi-grid">
+        <div class="kpi-card kpi-cyan">
+          <div class="kpi-title">TOTAL ALERTS ANALYZED</div>
+          <div class="kpi-value mono" id="kpiTotal">0</div>
+          <div class="kpi-foot">Active telemetry in soc_triage.db</div>
+        </div>
+        <div class="kpi-card kpi-red">
+          <div class="kpi-title">CRITICAL THREATS (TRUE POSITIVE)</div>
+          <div class="kpi-value mono" id="kpiCritical">0</div>
+          <div class="kpi-foot">Immediate L1/L2 escalation required</div>
+        </div>
+        <div class="kpi-card kpi-green">
+          <div class="kpi-title">SAFE / FALSE ALARMS</div>
+          <div class="kpi-value mono" id="kpiSafe">0</div>
+          <div class="kpi-foot">Verified benign or routine noise</div>
+        </div>
+        <div class="kpi-card kpi-amber">
+          <div class="kpi-title">SENT FOR MANUAL REVIEW</div>
+          <div class="kpi-value mono" id="kpiManual">0</div>
+          <div class="kpi-foot">Below <span id="kpiThreshLabel" class="mono">60%</span> confidence gate</div>
+        </div>
+      </div>
+
+      <div class="charts-grid">
+        <div class="glass-card">
+          <div class="card-head">
+            <span>THREAT BREAKDOWN</span>
+            <span class="mono tag-cyan">LIVE</span>
+          </div>
+          <div id="donutChart" class="chart-box"></div>
+        </div>
+
+        <div class="glass-card">
+          <div class="card-head">
+            <span>RISK SCORE DISTRIBUTION</span>
+            <span class="mono tag-cyan">0 - 100 SCALE</span>
+          </div>
+          <div id="riskChart" class="chart-box"></div>
+        </div>
+
+        <div class="glass-card">
+          <div class="card-head">
+            <span>TOP TRIGGERING DETECTORS</span>
+            <span class="mono tag-red">BY VOLUME &amp; RISK</span>
+          </div>
+          <div id="detectorChart" class="chart-box"></div>
+        </div>
+      </div>
+
+      <div class="glass-card">
+        <div class="card-head">
+          <span>HIGHEST-RISK PRIORITY QUEUE (CLICK ANY ROW TO EXPLAIN &amp; TRIAGE)</span>
+          <button class="btn-outline" id="goAnalyzerBtn">OPEN FULL QUEUE &amp; CSV UPLOAD</button>
+        </div>
+        <div class="table-wrap">
+          <table class="cyber-table" id="warroomTable">
+            <thead>
+              <tr>
+                <th>ALERT ID</th>
+                <th>CATEGORY</th>
+                <th>ENTITY</th>
+                <th>DETECTOR</th>
+                <th>RISK SCORE</th>
+                <th>CONFIDENCE</th>
+                <th>STATUS</th>
+                <th>ANALYST</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: DRAG-AND-DROP CSV THREAT ANALYZER -->
+    <section id="tab-analyzer" class="tab-panel">
+      <div class="analyzer-top">
+        <div class="drop-zone glass-card" id="dropZone">
+          <div class="drop-title mono">DRAG &amp; DROP ALERT CSV HERE</div>
+          <div class="drop-sub">or click to browse local .csv telemetry files</div>
+          <input type="file" id="csvFileInput" accept=".csv" hidden />
+          <div class="drop-actions">
+            <button class="btn-cyan" id="browseCsvBtn">SELECT CSV FILE</button>
+            <button class="btn-outline" id="loadSampleBtn">LOAD SAMPLE_ALERTS.CSV</button>
+            <button class="btn-green" id="exportCsvBtn">EXPORT TRIAGED CSV</button>
+          </div>
+        </div>
+
+        <div class="glass-card filter-card">
+          <div class="card-head"><span>QUEUE FILTERS</span></div>
+          <div class="filter-row">
+            <input type="text" id="queueSearch" class="cyber-input" placeholder="Search Alert ID, Category, Detector..." />
+            <select id="queueBucketFilter" class="cyber-input">
+              <option value="All">All Triage Buckets</option>
+              <option value="Critical Threat">Critical Threats Only</option>
+              <option value="Manual Review">Manual Review Only</option>
+              <option value="Safe / False Alarm">Safe / False Alarms Only</option>
+            </select>
+          </div>
+          <div class="filter-hint">
+            Adjust the <b>Confidence Gate</b> slider in the top bar (<span class="mono">0.50 - 0.90</span>) to dynamically shift uncertain alerts into Manual Review.
+          </div>
+        </div>
+      </div>
+
+      <div class="glass-card">
+        <div class="card-head">
+          <span>PRIORITIZED LIVE TRIAGE QUEUE</span>
+          <span class="mono" id="queueCountLabel">0 ALERTS</span>
+        </div>
+        <div class="table-wrap">
+          <table class="cyber-table" id="queueTable">
+            <thead>
+              <tr>
+                <th>ALERT ID</th>
+                <th>TIMESTAMP</th>
+                <th>CATEGORY</th>
+                <th>ENTITY</th>
+                <th>DETECTOR</th>
+                <th>RISK SCORE</th>
+                <th>CONFIDENCE</th>
+                <th>TRIAGE STATUS</th>
+                <th>ANALYST</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: SINGLE ALERT SIMULATOR (WHAT-IF TOOL) -->
+    <section id="tab-simulator" class="tab-panel">
+      <div class="sim-grid">
+        <div class="glass-card">
+          <div class="card-head">
+            <span>SINGLE ALERT SIMULATOR (WHAT-IF SANDBOX)</span>
+            <span class="mono tag-cyan">LIVE INFERENCE</span>
+          </div>
+          <form id="simForm" class="sim-form">
+            <div class="form-row">
+              <label>Attack Category
+                <select id="simCategory" class="cyber-input">
+                  <option>InitialAccess</option>
+                  <option>Execution</option>
+                  <option>Persistence</option>
+                  <option>PrivilegeEscalation</option>
+                  <option>DefenseEvasion</option>
+                  <option>CredentialAccess</option>
+                  <option>LateralMovement</option>
+                  <option>CommandAndControl</option>
+                  <option>Exfiltration</option>
+                  <option>Malware</option>
+                  <option>Ransomware</option>
+                  <option>SuspiciousActivity</option>
+                </select>
+              </label>
+              <label>Entity Type
+                <select id="simEntity" class="cyber-input">
+                  <option>Ip</option>
+                  <option>User</option>
+                  <option>Machine</option>
+                  <option>File</option>
+                  <option>Url</option>
+                  <option>Mailbox</option>
+                  <option>Process</option>
+                  <option>RegistryKey</option>
+                </select>
+              </label>
+              <label>Evidence Role
+                <select id="simRole" class="cyber-input">
+                  <option>Impacted</option>
+                  <option>Related</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="form-row">
+              <label>Detector ID
+                <input type="number" id="simDetector" class="cyber-input mono" value="7" min="0" />
+              </label>
+              <label>Alert Title ID
+                <input type="number" id="simTitle" class="cyber-input mono" value="6" min="0" />
+              </label>
+              <label>Alert Hour (UTC)
+                <input type="number" id="simHour" class="cyber-input mono" value="14" min="0" max="23" />
+              </label>
+            </div>
+
+            <div class="form-row">
+              <label>IP Address ID
+                <input type="number" id="simIp" class="cyber-input mono" value="27" min="0" />
+              </label>
+              <label>MITRE Techniques (semicolon-separated)
+                <input type="text" id="simMitreText" class="cyber-input mono" value="T1078;T1110" />
+              </label>
+            </div>
+
+            <div class="check-row">
+              <label class="chk"><input type="checkbox" id="simHasIp" checked /> IP Indicator Present</label>
+              <label class="chk"><input type="checkbox" id="simHasMitre" checked /> MITRE Technique Mapped</label>
+            </div>
+
+            <button type="submit" class="btn-cyan full-btn">RUN THREAT SIMULATION</button>
+          </form>
+        </div>
+
+        <div class="glass-card" id="simResultCard">
+          <div class="card-head"><span>SIMULATION VERDICT</span></div>
+          <div id="simEmpty" class="empty-msg">Adjust alert parameters on the left and click <b>RUN THREAT SIMULATION</b>.</div>
+          <div id="simOutput" class="hidden">
+            <div class="verdict-banner" id="simVerdictBadge">--</div>
+            <div class="sim-metrics">
+              <div class="mini-stat">
+                <div class="lbl">RISK SCORE</div>
+                <div class="mono big" id="simRiskScore">0</div>
+              </div>
+              <div class="mini-stat">
+                <div class="lbl">CONFIDENCE</div>
+                <div class="mono big" id="simConfidence">0%</div>
+              </div>
+            </div>
+            <div class="meter-wrap">
+              <div class="meter-bar" id="simConfBar"></div>
+            </div>
+            <div class="explain-box" id="simSummary"></div>
+            <div class="signal-list" id="simSignals"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: ANALYST FEEDBACK & LIVE AUDIT LOG -->
+    <section id="tab-audit" class="tab-panel">
+      <div class="glass-card">
+        <div class="card-head">
+          <span>PERSISTENT ANALYST AUDIT LOG (SOC_TRIAGE.DB)</span>
+          <div class="filter-row compact">
+            <input type="text" id="auditSearch" class="cyber-input" placeholder="Filter by Alert ID, Category, Notes..." />
+            <select id="auditFilter" class="cyber-input">
+              <option value="All">All Decisions</option>
+              <option value="Confirmed Threat">Confirmed Threat</option>
+              <option value="Dismissed">Dismissed</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="cyber-table" id="auditTable">
+            <thead>
+              <tr>
+                <th>DECIDED AT (UTC)</th>
+                <th>ALERT ID</th>
+                <th>CATEGORY</th>
+                <th>DETECTOR</th>
+                <th>RISK SCORE</th>
+                <th>CONFIDENCE</th>
+                <th>ANALYST ACTION</th>
+                <th>NOTES</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Plain-English Alert Explainer Side-Drawer -->
+  <div id="drawerOverlay" class="drawer-overlay hidden"></div>
+  <aside id="alertDrawer" class="drawer hidden">
+    <div class="drawer-head">
+      <div>
+        <div class="mono drawer-id" id="drawerAlertId">ALT-0000</div>
+        <div class="drawer-sub" id="drawerMeta">Category · Entity</div>
+      </div>
+      <button class="close-btn" id="closeDrawerBtn">✕</button>
+    </div>
+
+    <div class="drawer-body">
+      <div class="verdict-banner" id="drawerVerdict">--</div>
+
+      <div class="sim-metrics">
+        <div class="mini-stat">
+          <div class="lbl">RISK SCORE</div>
+          <div class="mono big" id="drawerRisk">0</div>
+        </div>
+        <div class="mini-stat">
+          <div class="lbl">CONFIDENCE</div>
+          <div class="mono big" id="drawerConf">0%</div>
+        </div>
+      </div>
+      <div class="meter-wrap"><div class="meter-bar" id="drawerConfBar"></div></div>
+
+      <div class="section-lbl">PLAIN-ENGLISH EXPLANATION</div>
+      <div class="explain-box" id="drawerSummary">Loading...</div>
+
+      <div class="section-lbl">KEY THREAT SIGNALS</div>
+      <div class="signal-grid" id="drawerSignals"></div>
+
+      <div class="section-lbl">L1 RECOMMENDED CHECKLIST</div>
+      <ul class="checklist" id="drawerChecklist"></ul>
+
+      <div class="section-lbl">ANALYST DECISION (SAVES TO SOC_TRIAGE.DB)</div>
+      <textarea id="drawerNotes" class="cyber-input" rows="2" placeholder="Optional investigation notes..."></textarea>
+      <div class="drawer-actions">
+        <button class="btn-red" id="btnConfirmThreat">CONFIRMED THREAT</button>
+        <button class="btn-green" id="btnDismissAlert">DISMISSED (SAFE)</button>
+      </div>
+    </div>
+  </aside>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

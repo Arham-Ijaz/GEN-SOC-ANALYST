@@ -183,3 +183,90 @@ def explain_single_alert(alert_row_df, pipeline, target_class):
 
     contributions.sort(key=lambda x: -abs(x["impact"]))
     return contributions[:8]
+
+
+def build_plain_english_explanation(alert_row_df, pipeline, pred_grade, confidence, prob_tp):
+    """
+    Translate an alert's prediction into plain-English SOC analyst reasons
+    (detector frequency, alert title rarity, MITRE presence, entity signals).
+    """
+    X = alert_row_df.drop(columns=["IncidentGrade"], errors="ignore").iloc[[0]]
+    feat_eng = pipeline.named_steps["preprocessor"].named_steps["features"]
+    eng = feat_eng.transform(X).iloc[0]
+
+    det_freq = float(eng.get("DetectorId_freq", 0.0))
+    title_freq = float(eng.get("AlertTitle_freq", 0.0))
+    has_mitre = int(eng.get("has_mitre", 0)) == 1
+    mitre_cnt = int(eng.get("mitre_count", 0))
+    entity_cnt = int(eng.get("entity_signal_count", 0))
+
+    if det_freq == 0.0:
+        detector_status = "Unseen / brand-new detector signature"
+    elif det_freq < 3.5:
+        detector_status = "Rare detector (triggers infrequently)"
+    elif det_freq < 6.5:
+        detector_status = "Moderate-volume detector"
+    else:
+        detector_status = "High-volume / noisy detector"
+
+    if title_freq == 0.0:
+        title_status = "Unseen alert title pattern"
+    elif title_freq < 3.5:
+        title_status = "Uncommon alert title (elevated suspicion)"
+    elif title_freq < 6.5:
+        title_status = "Moderately common alert title"
+    else:
+        title_status = "Frequent / routine alert title"
+
+    active_signals = []
+    signal_labels = [
+        ("has_IpAddress", "External/Network IP"),
+        ("has_Sha256", "File Hash (SHA256)"),
+        ("has_Url", "URL Indicator"),
+        ("has_DeviceId", "Endpoint Device"),
+        ("has_AccountSid", "User Account"),
+        ("has_NetworkMessageId", "Email Message"),
+        ("has_RegistryKey", "Windows Registry"),
+        ("has_FileName", "File Artifact"),
+    ]
+    for col, lbl in signal_labels:
+        if int(eng.get(col, 0)) == 1:
+            active_signals.append(lbl)
+
+    mitre_raw = str(X.iloc[0].get("MitreTechniques", "") or "")
+    mitre_codes = [m.strip() for m in mitre_raw.split(";") if m.strip() and m.strip().lower() != "nan"]
+
+    reasons = []
+    if det_freq < 3.5:
+        reasons.append("this detector fires rarely on routine traffic")
+    elif det_freq >= 6.5:
+        reasons.append("this detector is high-volume and often produces routine noise")
+
+    if title_freq < 3.5:
+        reasons.append("the alert title is uncommon")
+    if has_mitre:
+        reasons.append(f"{mitre_cnt} MITRE ATT&CK technique(s) are mapped")
+    else:
+        reasons.append("no MITRE ATT&CK technique was attached")
+    if entity_cnt >= 2:
+        reasons.append(f"{entity_cnt} linked entity signals were observed ({', '.join(active_signals[:3])})")
+
+    if pred_grade == "TruePositive":
+        verdict_phrase = "Flagged as a Critical Threat"
+    elif pred_grade == "BenignPositive":
+        verdict_phrase = "Classified as Authorized / Benign Activity"
+    else:
+        verdict_phrase = "Classified as a Safe / False Alarm"
+
+    summary = f"{verdict_phrase} ({confidence*100:.0f}% confidence) because " + ", and ".join(reasons[:3]) + "."
+
+    return {
+        "summary": summary,
+        "detector_frequency": detector_status,
+        "title_rarity": title_status,
+        "mitre_present": has_mitre,
+        "mitre_codes": mitre_codes,
+        "active_signals": active_signals,
+        "entity_signal_count": entity_cnt,
+        "risk_score": round(float(prob_tp) * 100.0, 1),
+    }

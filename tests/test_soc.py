@@ -108,6 +108,37 @@ class TestGenSocAnalyst(unittest.TestCase):
             blast = find_ioc_blast_radius(db_path, ["FIN-WS-04"], oid, iid)
             self.assertIsNotNone(blast)
 
+    def test_fastapi_endpoints_dashboard_simulate_and_feedback(self):
+        import server
+
+        resp_home = server.serve_home()
+        self.assertTrue(os.path.exists(resp_home.path))
+
+        data = server.get_dashboard(threshold=0.60)
+        self.assertIn("kpis", data)
+        self.assertGreater(data["kpis"]["total"], 0)
+
+        sim_req = server.SimulateRequest(
+            category="InitialAccess",
+            entity_type="Ip",
+            evidence_role="Impacted",
+            detector_id=7,
+            alert_title=6,
+            has_ip=True,
+            ip_address=27,
+            has_mitre=True,
+            mitre_techniques="T1078;T1110",
+            hour=14,
+            threshold=0.60,
+        )
+        sim_data = server.simulate_alert(sim_req)
+        self.assertIn("risk_score", sim_data)
+        self.assertIn("summary", sim_data["explanation"])
+
+        first_id = data["alerts"][0]["alert_db_id"]
+        exp_data = server.explain_alert(first_id, threshold=0.60)
+        self.assertIn("explanation", exp_data)
+
 
 if __name__ == "__main__":
     unittest.main()

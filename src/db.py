@@ -104,6 +104,25 @@ def init_db(conn):
         )
         """
     )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS alert_audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            alert_db_id INTEGER,
+            org_id INTEGER,
+            incident_id INTEGER,
+            alert_id TEXT,
+            category TEXT,
+            detector_id INTEGER,
+            predicted_grade TEXT,
+            confidence REAL,
+            risk_score REAL,
+            analyst_action TEXT NOT NULL,
+            notes TEXT DEFAULT '',
+            decided_at TEXT NOT NULL
+        )
+        """
+    )
     # Safe migrations if older DB file exists
     _ensure_column(conn, "alerts", "source_type", "TEXT DEFAULT 'GUIDE_ML'")
     _ensure_column(conn, "alerts", "extracted_iocs", "TEXT DEFAULT ''")
@@ -255,6 +274,134 @@ def get_incidents_df(db_path):
     return df
 
 
+def get_all_alerts_df(db_path, limit=500):
+    """Return stored alerts with their latest analyst action, ordered by risk descending."""
+    conn = get_connection(db_path)
+    df = pd.read_sql_query(
+        """
+        SELECT
+            a.id AS alert_db_id,
+            a.batch_name,
+            a.org_id,
+            a.incident_id,
+            a.alert_id,
+            a.timestamp,
+            a.category,
+            a.entity_type,
+            a.evidence_role,
+            a.detector_id,
+            a.mitre_techniques,
+            a.predicted_grade,
+            a.confidence,
+            a.needs_review,
+            a.priority,
+            a.prob_tp,
+            a.prob_bp,
+            a.prob_fp,
+            a.raw_json,
+            a.imported_at,
+            COALESCE(
+                (SELECT l.analyst_action FROM alert_audit_log l
+                 WHERE l.alert_db_id = a.id ORDER BY l.id DESC LIMIT 1),
+                ''
+            ) AS analyst_action
+        FROM alerts a
+        ORDER BY a.prob_tp DESC, a.confidence DESC, a.id DESC
+        LIMIT ?
+        """,
+        conn,
+        params=(int(limit),),
+    )
+    conn.close()
+    return df
+
+
+def get_alert_by_db_id(db_path, alert_db_id):
+    """Fetch a single stored alert row by its SQLite primary key."""
+    conn = get_connection(db_path)
+    row = conn.execute("SELECT * FROM alerts WHERE id = ?", (int(alert_db_id),)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def save_alert_feedback(db_path, alert_db_id, action, notes=""):
+    """
+    Record an analyst decision ('Confirmed Threat' or 'Dismissed') for an alert
+    into alert_audit_log and sync the parent incident in incidents/decision_history.
+    """
+    conn = get_connection(db_path)
+    cur = conn.cursor()
+    row = cur.execute("SELECT * FROM alerts WHERE id = ?", (int(alert_db_id),)).fetchone()
+    if not row:
+        conn.close()
+        raise ValueError(f"Alert id {alert_db_id} not found in database.")
+
+    now = _utc_now()
+    risk_score = round(float(row["prob_tp"]) * 100.0, 1)
+
+    cur.execute(
+        """
+        INSERT INTO alert_audit_log (
+            alert_db_id, org_id, incident_id, alert_id, category, detector_id,
+            predicted_grade, confidence, risk_score, analyst_action, notes, decided_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            int(alert_db_id),
+            int(row["org_id"]),
+            int(row["incident_id"]),
+            str(row["alert_id"] or ""),
+            str(row["category"] or ""),
+            int(row["detector_id"] if row["detector_id"] is not None else -1),
+            str(row["predicted_grade"] or ""),
+            float(row["confidence"] or 0.0),
+            risk_score,
+            action,
+            notes,
+            now,
+        ),
+    )
+
+    mapped_verdict = "TruePositive" if action == "Confirmed Threat" else "FalsePositive"
+    mapped_status = "Escalated" if action == "Confirmed Threat" else "Closed"
+    cur.execute(
+        """
+        UPDATE incidents
+        SET analyst_verdict = ?, status = ?, analyst_notes = ?, updated_at = ?
+        WHERE org_id = ? AND incident_id = ?
+        """,
+        (mapped_verdict, mapped_status, notes, now, int(row["org_id"]), int(row["incident_id"])),
+    )
+    cur.execute(
+        """
+        INSERT INTO decision_history (org_id, incident_id, verdict, status, notes, decided_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (int(row["org_id"]), int(row["incident_id"]), mapped_verdict, mapped_status, notes, now),
+    )
+    conn.commit()
+    conn.close()
+    return {"alert_db_id": int(alert_db_id), "action": action, "decided_at": now}
+
+
+def get_alert_audit_log(db_path, action_filter=None, search=None):
+    """Return persistent, filterable alert audit history from soc_triage.db."""
+    conn = get_connection(db_path)
+    query = "SELECT * FROM alert_audit_log WHERE 1=1"
+    params = []
+    if action_filter and action_filter != "All":
+        query += " AND analyst_action = ?"
+        params.append(action_filter)
+    if search and search.strip():
+        like = f"%{search.strip()}%"
+        query += " AND (alert_id LIKE ? OR category LIKE ? OR CAST(detector_id AS TEXT) LIKE ? OR notes LIKE ?)"
+        params.extend([like, like, like, like])
+    query += " ORDER BY id DESC LIMIT 300"
+    df = pd.read_sql_query(query, conn, params=params)
+    conn.close()
+    return df
+
+
 def get_incident_alerts_df(db_path, org_id, incident_id):
     """Return all alerts for a specific incident sorted chronologically."""
     conn = get_connection(db_path)
@@ -263,6 +410,134 @@ def get_incident_alerts_df(db_path, org_id, incident_id):
         conn,
         params=(int(org_id), int(incident_id)),
     )
+    conn.close()
+    return df
+
+
+def get_all_alerts_df(db_path, limit=500):
+    """Return stored alerts with their latest analyst action, ordered by risk descending."""
+    conn = get_connection(db_path)
+    df = pd.read_sql_query(
+        """
+        SELECT
+            a.id AS alert_db_id,
+            a.batch_name,
+            a.org_id,
+            a.incident_id,
+            a.alert_id,
+            a.timestamp,
+            a.category,
+            a.entity_type,
+            a.evidence_role,
+            a.detector_id,
+            a.mitre_techniques,
+            a.predicted_grade,
+            a.confidence,
+            a.needs_review,
+            a.priority,
+            a.prob_tp,
+            a.prob_bp,
+            a.prob_fp,
+            a.raw_json,
+            a.imported_at,
+            COALESCE(
+                (SELECT l.analyst_action FROM alert_audit_log l
+                 WHERE l.alert_db_id = a.id ORDER BY l.id DESC LIMIT 1),
+                ''
+            ) AS analyst_action
+        FROM alerts a
+        ORDER BY a.prob_tp DESC, a.confidence DESC, a.id DESC
+        LIMIT ?
+        """,
+        conn,
+        params=(int(limit),),
+    )
+    conn.close()
+    return df
+
+
+def get_alert_by_db_id(db_path, alert_db_id):
+    """Fetch a single stored alert row by its SQLite primary key."""
+    conn = get_connection(db_path)
+    row = conn.execute("SELECT * FROM alerts WHERE id = ?", (int(alert_db_id),)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def save_alert_feedback(db_path, alert_db_id, action, notes=""):
+    """
+    Record an analyst decision ('Confirmed Threat' or 'Dismissed') for an alert
+    into alert_audit_log and sync the parent incident in incidents/decision_history.
+    """
+    conn = get_connection(db_path)
+    cur = conn.cursor()
+    row = cur.execute("SELECT * FROM alerts WHERE id = ?", (int(alert_db_id),)).fetchone()
+    if not row:
+        conn.close()
+        raise ValueError(f"Alert id {alert_db_id} not found in database.")
+
+    now = _utc_now()
+    risk_score = round(float(row["prob_tp"]) * 100.0, 1)
+
+    cur.execute(
+        """
+        INSERT INTO alert_audit_log (
+            alert_db_id, org_id, incident_id, alert_id, category, detector_id,
+            predicted_grade, confidence, risk_score, analyst_action, notes, decided_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            int(alert_db_id),
+            int(row["org_id"]),
+            int(row["incident_id"]),
+            str(row["alert_id"] or ""),
+            str(row["category"] or ""),
+            int(row["detector_id"] if row["detector_id"] is not None else -1),
+            str(row["predicted_grade"] or ""),
+            float(row["confidence"] or 0.0),
+            risk_score,
+            action,
+            notes,
+            now,
+        ),
+    )
+
+    mapped_verdict = "TruePositive" if action == "Confirmed Threat" else "FalsePositive"
+    mapped_status = "Escalated" if action == "Confirmed Threat" else "Closed"
+    cur.execute(
+        """
+        UPDATE incidents
+        SET analyst_verdict = ?, status = ?, analyst_notes = ?, updated_at = ?
+        WHERE org_id = ? AND incident_id = ?
+        """,
+        (mapped_verdict, mapped_status, notes, now, int(row["org_id"]), int(row["incident_id"])),
+    )
+    cur.execute(
+        """
+        INSERT INTO decision_history (org_id, incident_id, verdict, status, notes, decided_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (int(row["org_id"]), int(row["incident_id"]), mapped_verdict, mapped_status, notes, now),
+    )
+    conn.commit()
+    conn.close()
+    return {"alert_db_id": int(alert_db_id), "action": action, "decided_at": now}
+
+
+def get_alert_audit_log(db_path, action_filter=None, search=None):
+    """Return persistent, filterable alert audit history from soc_triage.db."""
+    conn = get_connection(db_path)
+    query = "SELECT * FROM alert_audit_log WHERE 1=1"
+    params = []
+    if action_filter and action_filter != "All":
+        query += " AND analyst_action = ?"
+        params.append(action_filter)
+    if search and search.strip():
+        like = f"%{search.strip()}%"
+        query += " AND (alert_id LIKE ? OR category LIKE ? OR CAST(detector_id AS TEXT) LIKE ? OR notes LIKE ?)"
+        params.extend([like, like, like, like])
+    query += " ORDER BY id DESC LIMIT 300"
+    df = pd.read_sql_query(query, conn, params=params)
     conn.close()
     return df
 
@@ -345,6 +620,134 @@ def get_decision_history(db_path, org_id=None, incident_id=None):
     return df
 
 
+def get_all_alerts_df(db_path, limit=500):
+    """Return stored alerts with their latest analyst action, ordered by risk descending."""
+    conn = get_connection(db_path)
+    df = pd.read_sql_query(
+        """
+        SELECT
+            a.id AS alert_db_id,
+            a.batch_name,
+            a.org_id,
+            a.incident_id,
+            a.alert_id,
+            a.timestamp,
+            a.category,
+            a.entity_type,
+            a.evidence_role,
+            a.detector_id,
+            a.mitre_techniques,
+            a.predicted_grade,
+            a.confidence,
+            a.needs_review,
+            a.priority,
+            a.prob_tp,
+            a.prob_bp,
+            a.prob_fp,
+            a.raw_json,
+            a.imported_at,
+            COALESCE(
+                (SELECT l.analyst_action FROM alert_audit_log l
+                 WHERE l.alert_db_id = a.id ORDER BY l.id DESC LIMIT 1),
+                ''
+            ) AS analyst_action
+        FROM alerts a
+        ORDER BY a.prob_tp DESC, a.confidence DESC, a.id DESC
+        LIMIT ?
+        """,
+        conn,
+        params=(int(limit),),
+    )
+    conn.close()
+    return df
+
+
+def get_alert_by_db_id(db_path, alert_db_id):
+    """Fetch a single stored alert row by its SQLite primary key."""
+    conn = get_connection(db_path)
+    row = conn.execute("SELECT * FROM alerts WHERE id = ?", (int(alert_db_id),)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def save_alert_feedback(db_path, alert_db_id, action, notes=""):
+    """
+    Record an analyst decision ('Confirmed Threat' or 'Dismissed') for an alert
+    into alert_audit_log and sync the parent incident in incidents/decision_history.
+    """
+    conn = get_connection(db_path)
+    cur = conn.cursor()
+    row = cur.execute("SELECT * FROM alerts WHERE id = ?", (int(alert_db_id),)).fetchone()
+    if not row:
+        conn.close()
+        raise ValueError(f"Alert id {alert_db_id} not found in database.")
+
+    now = _utc_now()
+    risk_score = round(float(row["prob_tp"]) * 100.0, 1)
+
+    cur.execute(
+        """
+        INSERT INTO alert_audit_log (
+            alert_db_id, org_id, incident_id, alert_id, category, detector_id,
+            predicted_grade, confidence, risk_score, analyst_action, notes, decided_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            int(alert_db_id),
+            int(row["org_id"]),
+            int(row["incident_id"]),
+            str(row["alert_id"] or ""),
+            str(row["category"] or ""),
+            int(row["detector_id"] if row["detector_id"] is not None else -1),
+            str(row["predicted_grade"] or ""),
+            float(row["confidence"] or 0.0),
+            risk_score,
+            action,
+            notes,
+            now,
+        ),
+    )
+
+    mapped_verdict = "TruePositive" if action == "Confirmed Threat" else "FalsePositive"
+    mapped_status = "Escalated" if action == "Confirmed Threat" else "Closed"
+    cur.execute(
+        """
+        UPDATE incidents
+        SET analyst_verdict = ?, status = ?, analyst_notes = ?, updated_at = ?
+        WHERE org_id = ? AND incident_id = ?
+        """,
+        (mapped_verdict, mapped_status, notes, now, int(row["org_id"]), int(row["incident_id"])),
+    )
+    cur.execute(
+        """
+        INSERT INTO decision_history (org_id, incident_id, verdict, status, notes, decided_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (int(row["org_id"]), int(row["incident_id"]), mapped_verdict, mapped_status, notes, now),
+    )
+    conn.commit()
+    conn.close()
+    return {"alert_db_id": int(alert_db_id), "action": action, "decided_at": now}
+
+
+def get_alert_audit_log(db_path, action_filter=None, search=None):
+    """Return persistent, filterable alert audit history from soc_triage.db."""
+    conn = get_connection(db_path)
+    query = "SELECT * FROM alert_audit_log WHERE 1=1"
+    params = []
+    if action_filter and action_filter != "All":
+        query += " AND analyst_action = ?"
+        params.append(action_filter)
+    if search and search.strip():
+        like = f"%{search.strip()}%"
+        query += " AND (alert_id LIKE ? OR category LIKE ? OR CAST(detector_id AS TEXT) LIKE ? OR notes LIKE ?)"
+        params.extend([like, like, like, like])
+    query += " ORDER BY id DESC LIMIT 300"
+    df = pd.read_sql_query(query, conn, params=params)
+    conn.close()
+    return df
+
+
 def export_feedback_df(db_path):
     """Export analyst-reviewed alerts joined with their human verdict for retraining."""
     conn = get_connection(db_path)
@@ -363,5 +766,133 @@ def export_feedback_df(db_path):
         """,
         conn,
     )
+    conn.close()
+    return df
+
+
+def get_all_alerts_df(db_path, limit=500):
+    """Return stored alerts with their latest analyst action, ordered by risk descending."""
+    conn = get_connection(db_path)
+    df = pd.read_sql_query(
+        """
+        SELECT
+            a.id AS alert_db_id,
+            a.batch_name,
+            a.org_id,
+            a.incident_id,
+            a.alert_id,
+            a.timestamp,
+            a.category,
+            a.entity_type,
+            a.evidence_role,
+            a.detector_id,
+            a.mitre_techniques,
+            a.predicted_grade,
+            a.confidence,
+            a.needs_review,
+            a.priority,
+            a.prob_tp,
+            a.prob_bp,
+            a.prob_fp,
+            a.raw_json,
+            a.imported_at,
+            COALESCE(
+                (SELECT l.analyst_action FROM alert_audit_log l
+                 WHERE l.alert_db_id = a.id ORDER BY l.id DESC LIMIT 1),
+                ''
+            ) AS analyst_action
+        FROM alerts a
+        ORDER BY a.prob_tp DESC, a.confidence DESC, a.id DESC
+        LIMIT ?
+        """,
+        conn,
+        params=(int(limit),),
+    )
+    conn.close()
+    return df
+
+
+def get_alert_by_db_id(db_path, alert_db_id):
+    """Fetch a single stored alert row by its SQLite primary key."""
+    conn = get_connection(db_path)
+    row = conn.execute("SELECT * FROM alerts WHERE id = ?", (int(alert_db_id),)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def save_alert_feedback(db_path, alert_db_id, action, notes=""):
+    """
+    Record an analyst decision ('Confirmed Threat' or 'Dismissed') for an alert
+    into alert_audit_log and sync the parent incident in incidents/decision_history.
+    """
+    conn = get_connection(db_path)
+    cur = conn.cursor()
+    row = cur.execute("SELECT * FROM alerts WHERE id = ?", (int(alert_db_id),)).fetchone()
+    if not row:
+        conn.close()
+        raise ValueError(f"Alert id {alert_db_id} not found in database.")
+
+    now = _utc_now()
+    risk_score = round(float(row["prob_tp"]) * 100.0, 1)
+
+    cur.execute(
+        """
+        INSERT INTO alert_audit_log (
+            alert_db_id, org_id, incident_id, alert_id, category, detector_id,
+            predicted_grade, confidence, risk_score, analyst_action, notes, decided_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            int(alert_db_id),
+            int(row["org_id"]),
+            int(row["incident_id"]),
+            str(row["alert_id"] or ""),
+            str(row["category"] or ""),
+            int(row["detector_id"] if row["detector_id"] is not None else -1),
+            str(row["predicted_grade"] or ""),
+            float(row["confidence"] or 0.0),
+            risk_score,
+            action,
+            notes,
+            now,
+        ),
+    )
+
+    mapped_verdict = "TruePositive" if action == "Confirmed Threat" else "FalsePositive"
+    mapped_status = "Escalated" if action == "Confirmed Threat" else "Closed"
+    cur.execute(
+        """
+        UPDATE incidents
+        SET analyst_verdict = ?, status = ?, analyst_notes = ?, updated_at = ?
+        WHERE org_id = ? AND incident_id = ?
+        """,
+        (mapped_verdict, mapped_status, notes, now, int(row["org_id"]), int(row["incident_id"])),
+    )
+    cur.execute(
+        """
+        INSERT INTO decision_history (org_id, incident_id, verdict, status, notes, decided_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (int(row["org_id"]), int(row["incident_id"]), mapped_verdict, mapped_status, notes, now),
+    )
+    conn.commit()
+    conn.close()
+    return {"alert_db_id": int(alert_db_id), "action": action, "decided_at": now}
+
+
+def get_alert_audit_log(db_path, action_filter=None, search=None):
+    """Return persistent, filterable alert audit history from soc_triage.db."""
+    conn = get_connection(db_path)
+    query = "SELECT * FROM alert_audit_log WHERE 1=1"
+    params = []
+    if action_filter and action_filter != "All":
+        query += " AND analyst_action = ?"
+        params.append(action_filter)
+    if search and search.strip():
+        like = f"%{search.strip()}%"
+        query += " AND (alert_id LIKE ? OR category LIKE ? OR CAST(detector_id AS TEXT) LIKE ? OR notes LIKE ?)"
+        params.extend([like, like, like, like])
+    query += " ORDER BY id DESC LIMIT 300"
+    df = pd.read_sql_query(query, conn, params=params)
     conn.close()
     return df
